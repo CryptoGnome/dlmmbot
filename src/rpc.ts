@@ -8,8 +8,13 @@ import { env } from "./config.js";
  */
 const RPC_TIMEOUT_MS = 20_000;
 
-/** Primary-side failures worth a second shot at the backup node. */
-const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+/**
+ * Primary-side failures worth a second shot at the backup node. 401/403 are
+ * the node refusing its own key (revoked, suspended, or out of plan credits,
+ * which Helius reports as a bare "403 Forbidden"): nothing about the request
+ * is wrong, so the backup can still answer it.
+ */
+const RETRYABLE_STATUS = new Set([401, 403, 408, 429, 500, 502, 503, 504]);
 
 /**
  * A Connection that actually honours RPC_URL_FALLBACK.

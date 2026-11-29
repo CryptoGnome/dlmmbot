@@ -58,6 +58,23 @@ describe("makeConnection RPC failover", () => {
     expect(seen.some((u) => u.includes("backup.test"))).toBe(true);
   });
 
+  // 2026-11-28: Helius answered every call "403 Forbidden" once the plan's
+  // monthly credits ran out. The backup node was healthy and never tried, and
+  // the bot sat blind for five hours.
+  it.each([401, 403])("falls back when the primary refuses its own key (%i)", async (status) => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      const url = urlOf(input);
+      seen.push(url);
+      if (url.startsWith(PRIMARY)) return new Response("Forbidden", { status });
+      return slotReply(55);
+    }));
+
+    await expect(makeConnection().getSlot()).resolves.toBe(55);
+    expect(seen[0]).toContain("primary.test");
+    expect(seen[1]).toContain("backup.test");
+  });
+
   it("does not retry a primary response that simply is not retryable", async () => {
     const seen: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
