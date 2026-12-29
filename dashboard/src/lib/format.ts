@@ -76,6 +76,7 @@ export function gateLabel(gate: string): string {
     majors_exit_cooldown: "Majors on exit cooldown",
     P1_fee_offset_deferred: "P1 would defer (fees)",
     insider_clusters: "Insider clusters",
+    insider_data_unavailable: "No insider data",
     age_min: "Too young",
     age_max: "Too old",
     claim: "Fee claim",

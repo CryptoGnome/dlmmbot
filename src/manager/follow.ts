@@ -280,10 +280,14 @@ async function openFollowLeg(
 
   // Fresh safety vetting each leg — a chain must never out-live the token's
   // integrity. A hard vet FAILURE is terminal for the chain; a vet ERROR
-  // (rugcheck/RPC down) is a wait, not a verdict.
+  // or a vet blind for lack of data (rugcheck/RPC down) is a wait, not a verdict.
   const vet = await vetToken(chain.token_mint, poolCreatedAt ? Date.parse(poolCreatedAt) : null);
   if (vet.verdict === "error") return;
   if (vet.verdict !== "pass") {
+    if (vet.hardFailures.every((h) => h.gate.endsWith("_data_unavailable"))) {
+      openFailUntil.set(chain.id, now() + (config().follow.open_fail_cooldown_s || 300));
+      return;
+    }
     endChain(chain, `vet_${vet.hardFailures[0]?.gate ?? "failed"}`);
     return;
   }

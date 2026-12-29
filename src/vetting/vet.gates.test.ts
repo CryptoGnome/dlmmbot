@@ -3,6 +3,8 @@ import { PublicKey, SystemProgram } from "@solana/web3.js";
 import { vetToken } from "./vet.js";
 import { fetchReport, type RugcheckReport } from "./rugcheck.js";
 import { fetchTokenFacts } from "./onchain.js";
+import { holdersExcludingAmms } from "./holders.js";
+import { detectInsiderClusterPct } from "./clusters.js";
 import { installConfig, restoreConfig } from "../test/config.js";
 import { useMemoryDb, resetTestDb } from "../test/db.js";
 import { getDb, isBlacklisted, now, recordCreatorRug } from "../db/db.js";
@@ -15,6 +17,11 @@ vi.mock("./rugcheck.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./rugcheck.js")>()),
   fetchReport: vi.fn(),
 }));
+vi.mock("./holders.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./holders.js")>()),
+  holdersExcludingAmms: vi.fn(async () => []),
+}));
+vi.mock("./clusters.js", () => ({ detectInsiderClusterPct: vi.fn(async () => null) }));
 vi.mock("./jupdata.js", () => ({ jupAsset: vi.fn(async () => null) }));
 vi.mock("../scanner/gmgn.js", () => ({
   tokenSecurity: vi.fn(async () => null),
@@ -27,6 +34,11 @@ const THREE_H_AGO = Date.now() - 3 * 3600_000;
 
 const factsMock = vi.mocked(fetchTokenFacts);
 const reportMock = vi.mocked(fetchReport);
+const sharesMock = vi.mocked(holdersExcludingAmms);
+const scanMock = vi.mocked(detectInsiderClusterPct);
+
+/** One RugCheck network holding `pct`% of the 1e9 supply. */
+const network = (pct: number) => [{ id: "n1", type: "transfer" as const, size: 3, tokenAmount: pct * 1e7, currentHolding: pct * 1e7 }];
 
 function onchainFacts() {
   return {
@@ -49,7 +61,7 @@ function rugReport(partial: Partial<RugcheckReport> = {}): RugcheckReport {
     creatorTokens: null,
     rugged: false,
     graphInsidersDetected: 0,
-    insiderNetworks: null,
+    insiderNetworks: network(1),
     totalHolders: 500,
     totalLPProviders: 10,
     totalMarketLiquidity: 1e6,
@@ -194,5 +206,82 @@ describe("vetToken fail-closed gates", () => {
     expect(r.facts.securityDataUnavailable).toBe(true);
     // Soft note only — must not hard-fail an otherwise clean token.
     expect(r.verdict).toBe("pass");
+  });
+});
+
+// Written before the gate. On 2026-12-13 TWO was bought while RugCheck was down
+// and the RPC scan was blind; nine minutes later RugCheck read 35.6% against a
+// 10% limit. Ways "no insider reading" can go wrong:
+//  U1 both sources blind and the token passes
+//  U2 RugCheck answers but lists no networks, the scan is blind, and it passes
+//  U3 networks exist but supply is unknown, so no % can be computed, and it passes
+//  U4 a measured 0% is mistaken for "no reading" and a clean token is refused
+//  U5 blindness burns the token's 24h blacklist slot, so recovery comes too late
+//  U6 blindness masks a permanent failure, which then escapes the blacklist
+//  U7 a token over the limit is reported as unreadable instead
+//  U8 the gate fires with the operator's insider switch off
+describe("insider gate with no reading", () => {
+  beforeEach(() => {
+    useMemoryDb();
+    installConfig();
+    factsMock.mockReset().mockResolvedValue({ ...onchainFacts(), largestAccounts: [{ address: "a", amount: 1 }] as never });
+    reportMock.mockReset().mockResolvedValue(null);
+    // RPC holders resolve, as they did for TWO: only the insider reading is missing.
+    sharesMock.mockReset().mockResolvedValue([{ owner: "H1", pct: 5 }, { owner: "H2", pct: 4 }] as never);
+    scanMock.mockReset().mockResolvedValue(null);
+  });
+  afterEach(() => {
+    restoreConfig();
+    resetTestDb();
+  });
+
+  it("U1/U5: RugCheck down and the scan blind fails, without a 24h ban", async () => {
+    const r = await vetToken(MINT, THREE_H_AGO);
+    expect(r.verdict).toBe("fail");
+    expect(gatesOf(r)).toEqual(["insider_data_unavailable"]);
+    expect(isBlacklisted(MINT)).toBeNull();
+    // Recovered on the next sweep: the same token passes.
+    reportMock.mockResolvedValue(rugReport());
+    expect((await vetToken(MINT, THREE_H_AGO)).verdict).toBe("pass");
+  });
+
+  it.each([["null", null], ["an empty list", []]])("U2: RugCheck lists no networks (%s) and the scan is blind", async (_n, insiderNetworks) => {
+    reportMock.mockResolvedValue(rugReport({ insiderNetworks }));
+    const r = await vetToken(MINT, THREE_H_AGO);
+    expect(gatesOf(r)).toEqual(["insider_data_unavailable"]);
+    expect(isBlacklisted(MINT)).toBeNull();
+  });
+
+  it("U3: networks exist but supply is unknown", async () => {
+    factsMock.mockResolvedValue({ ...onchainFacts(), supplyRaw: 0 });
+    reportMock.mockResolvedValue(rugReport());
+    expect(gatesOf(await vetToken(MINT, THREE_H_AGO))).toEqual(["insider_data_unavailable"]);
+  });
+
+  it.each([0, 6])("U4: a scan reading of %s%% is a reading", async (pct) => {
+    scanMock.mockResolvedValue(pct);
+    const r = await vetToken(MINT, THREE_H_AGO);
+    expect(r.verdict).toBe("pass");
+    expect(r.facts.insiderClusterPct).toBe(pct);
+  });
+
+  it("U6: a permanent failure alongside blindness still earns the ban", async () => {
+    sharesMock.mockResolvedValue([{ owner: "W", pct: 60 }] as never);
+    const r = await vetToken(MINT, THREE_H_AGO);
+    expect(gatesOf(r)).toContain("single_holder");
+    expect(gatesOf(r)).toContain("insider_data_unavailable");
+    expect(isBlacklisted(MINT)).toContain("single_holder");
+  });
+
+  it("U7: over the limit is insider_clusters, from either source", async () => {
+    scanMock.mockResolvedValue(35.6);
+    expect(gatesOf(await vetToken(MINT, THREE_H_AGO))).toEqual(["insider_clusters"]);
+    reportMock.mockResolvedValue(rugReport({ insiderNetworks: network(35.6) }));
+    expect(gatesOf(await vetToken("Tok2222222222222222222222222222222222222", THREE_H_AGO))).toEqual(["insider_clusters"]);
+  });
+
+  it("U8: respects the insider_gate_enabled master switch", async () => {
+    installConfig((c) => { c.vetting.insider_gate_enabled = false; });
+    expect((await vetToken(MINT, THREE_H_AGO)).verdict).toBe("pass");
   });
 });

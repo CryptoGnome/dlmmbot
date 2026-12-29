@@ -19,6 +19,7 @@ vi.mock("../market.js", async (importOriginal) => {
 });
 
 import { fetchPool } from "../scanner/meteora.js";
+import { vetToken } from "../vetting/vet.js";
 import { armFollowChain, tickFollowChains, onFollowLegClosed, hasActiveFollowChain, resetFollowStateForTests } from "./follow.js";
 import { FakeExecutor } from "../test/fakeExecutor.js";
 import { installConfig, restoreConfig } from "../test/config.js";
@@ -268,6 +269,51 @@ describe("follow arming and dip timeout (2026-08-17)", () => {
     await tickFollowChains(exec);
     expect(exec.opens).toHaveLength(1);
     expect(loadChain().state).toBe("leg_open");
+  });
+
+  // The vet now refuses a token it has no insider reading for. For a chain that
+  // is an outage, not a verdict on the token. Ways to get it wrong:
+  //  W1 the outage ends the chain  W2 a leg opens anyway
+  //  W3 the vet, with its RPC scan, reruns every 15s tick for the whole outage
+  //  W4 a real failure in the same vet is waited out instead of ending the chain
+  const vetFails = (...gates: string[]) => vi.mocked(vetToken).mockResolvedValue({
+    mint: "mint1", verdict: "fail", softScore: 0, facts: {} as never,
+    hardFailures: gates.map((gate) => ({ gate, value: "", limit: "" })),
+  });
+  const vetPasses = () => vi.mocked(vetToken).mockResolvedValue({
+    mint: "mint1", verdict: "pass", softScore: 80, facts: {} as never, hardFailures: [],
+  });
+
+  it("W1-W3: a vet blind for lack of data waits out the cooldown, then the leg opens", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-17T12:00:00Z"));
+    armFollowChain(basePos(insertOpenPosition({ entrySol: 0.3, entryPrice: 1 })), 1.0, 200_000);
+    vi.mocked(fetchPool).mockResolvedValue(hotPool(0.89));
+    vetFails("holder_data_unavailable", "insider_data_unavailable");
+    vi.mocked(vetToken).mockClear();
+    await tickFollowChains(exec);
+    vi.setSystemTime(new Date("2026-08-17T12:00:30Z"));
+    await tickFollowChains(exec);
+    expect(vi.mocked(vetToken)).toHaveBeenCalledTimes(1);
+    expect(exec.opens).toHaveLength(0);
+    expect(loadChain().state).toBe("awaiting_dip");
+
+    vetPasses();
+    vi.setSystemTime(new Date("2026-08-17T12:06:00Z"));
+    await tickFollowChains(exec);
+    expect(exec.opens).toHaveLength(1);
+  });
+
+  it("W4: a real failure alongside missing data still ends the chain", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-17T12:00:00Z"));
+    armFollowChain(basePos(insertOpenPosition({ entrySol: 0.3, entryPrice: 1 })), 1.0, 200_000);
+    vi.mocked(fetchPool).mockResolvedValue(hotPool(0.89));
+    vetFails("single_holder", "insider_data_unavailable");
+    await tickFollowChains(exec);
+    vetPasses();
+    expect(exec.opens).toHaveLength(0);
+    expect(loadChain().end_reason).toBe("vet_single_holder");
   });
 
   it("resets the dip clock when a chain re-enters awaiting_dip after a new high", async () => {

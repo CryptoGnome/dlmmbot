@@ -7,6 +7,7 @@
  * live Meteora sweep. Needs RPC_URL in the environment. Paper mode, GMGN off:
  * it spends no money. It makes one RugCheck call per token on the free quota
  * the live bot shares from the same IP, so keep --n small.
+ * Every token is then vetted again with RugCheck pointed at a closed port.
  * Writes <out>/report.json and exits non-zero if any check fails.
  *
  * Failure modes, written before the implementation. Each is a check below:
@@ -25,6 +26,8 @@
  *     "largest holder" is the token's own liquidity pool
  *  F10 an account dropped as a pool or locker is really a wallet: its on-chain
  *     owner is not the program address RugCheck reported
+ *  F11 with RugCheck unreachable, a token the RPC scan cannot read passes the
+ *     insider gate, or is banned for 24h on missing data alone
  */
 import Database from "better-sqlite3";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -58,7 +61,8 @@ writeFileSync(process.env.FARMER_ENV_PATH, "FARMER_MODE=paper\n");
 const { PublicKey } = await import("@solana/web3.js");
 const { config } = await import("../config.js");
 const { vetToken } = await import("../vetting/vet.js");
-const { fetchReport } = await import("../vetting/rugcheck.js");
+const { fetchReport, _resetRugcheckStateForTests } = await import("../vetting/rugcheck.js");
+const { getDb, isBlacklisted } = await import("../db/db.js");
 const { fetchTokenFacts, connection } = await import("../vetting/onchain.js");
 const { holdersExcludingAmms } = await import("../vetting/holders.js");
 const { detectInsiderClusterPct, funderFromParsedTxs, parsedTxs } = await import("../vetting/clusters.js");
@@ -195,10 +199,30 @@ for (const mint of mints) {
   });
 }
 
+// F11: a real RugCheck outage. The bans above are cleared so each token is vetted in full.
+config().apis.rugcheck = "http://127.0.0.1:9";
+_resetRugcheckStateForTests();
+getDb().prepare("DELETE FROM blacklist").run();
+const outage: Array<{ mint: string; verdict: string; insiderPct: number | null; gates: string[] }> = [];
+for (const mint of mints) {
+  const vet = await vetToken(mint, null);
+  const pct = vet.facts.insiderClusterPct;
+  const gates = vet.hardFailures.map((h) => h.gate);
+  const blind = pct === null;
+  const missingDataOnly = gates.length > 0 && gates.every((g) => g.endsWith("_data_unavailable"));
+  check("F11", mint, `RugCheck down: ${blind ? "no reading is refused" : `scan read ${pct.toFixed(1)}%`}, and missing data alone is no ban`,
+    vet.facts.rugcheckScoreNormalised === null && blind === gates.includes("insider_data_unavailable")
+      && !(blind && vet.verdict === "pass") && !(missingDataOnly && isBlacklisted(mint)),
+    { verdict: vet.verdict, pct, gates, ban: isBlacklisted(mint) });
+  outage.push({ mint, verdict: vet.verdict, insiderPct: pct, gates });
+}
+const blindTokens = outage.filter((o) => o.insiderPct === null).length;
+if (!blindTokens) console.log("NOTE  F11 the RPC scan read every token, so the no-reading path was not exercised; pass a mint held by trading bots");
+
 const failed = checks.filter((x) => !x.pass);
 writeFileSync(join(out, "report.json"), JSON.stringify({
   ranAt: new Date().toISOString(), mints, passed: checks.length - failed.length, failed: failed.length,
-  v1TransactionsExercised: v1Seen, tokens, checks,
+  v1TransactionsExercised: v1Seen, noReadingExercised: blindTokens, tokens, rugcheckDown: outage, checks,
 }, null, 2));
 if (!keep) for (const f of ["farmer.db", "farmer.db-wal", "farmer.db-shm"]) rmSync(join(out, f), { force: true });
 console.log(`\n${checks.length - failed.length}/${checks.length} checks passed — ${join(out, "report.json")}`);

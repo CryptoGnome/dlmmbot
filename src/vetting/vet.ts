@@ -190,6 +190,12 @@ export async function vetToken(mint: string, poolCreatedAtMs: number | null): Pr
       }
   }
 
+  // FAIL CLOSED (§2.2): neither source produced a number. Until 2026-12-29 this
+  // passed: on 2026-12-13 TWO was bought while RugCheck was down, nine minutes
+  // before RugCheck put its insider networks at 35.6%.
+  if (v.insider_gate_enabled !== false && facts.insiderClusterPct === null)
+    fail("insider_data_unavailable", "no RugCheck networks and no RPC funding scan", "at least one insider source");
+
   // --- GMGN cross-check layer (degrades silently on API failure) ---
   // Jupiter has nothing to do with GMGN — different host, different limiter,
   // neither gates the other — but it was awaited behind both, so a vet paid
@@ -316,7 +322,7 @@ export async function vetToken(mint: string, poolCreatedAtMs: number | null): Pr
   const verdict = hard.length === 0 ? "pass" : "fail";
   // Transient fail-closed gates (age_min will pass with time; *_unavailable will
   // pass when the API recovers) don't earn the 24h token blacklist by themselves.
-  const TRANSIENT_GATES = new Set(["age_min", "age_unknown", "holder_data_unavailable"]);
+  const TRANSIENT_GATES = new Set(["age_min", "age_unknown", "holder_data_unavailable", "insider_data_unavailable"]);
   if (verdict === "fail" && hard.some((h) => !TRANSIENT_GATES.has(h.gate))) {
     blacklist(mint, "token", hard.map((h) => h.gate).join(","), 24);
   }

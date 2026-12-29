@@ -934,7 +934,7 @@ export function buildLiveBookSnapshot(root) {
     const INTERESTING_SKIP = new Set([
       "open_failed", "majors_open_failed", "tranche_open_failed",
       "bin_rent", "majors_bin_rent", "size_zero", "already_positioned",
-      "slots_full", "follow_active", "reentry_limit", "insider_clusters",
+      "slots_full", "follow_active", "reentry_limit", "insider_clusters", "insider_data_unavailable",
       "majors_rsi_warmup", "majors_swing_high", "majors_entry_timing",
       "majors_fee_tvl_30m", "majors_token_open", "majors_deploy_cap",
       "majors_pool_share", "micro_score", "micro_tvl", "micro_slots_full",
